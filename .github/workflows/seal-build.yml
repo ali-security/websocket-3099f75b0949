@@ -1,0 +1,122 @@
+name: seal-build
+
+# Upstream gorilla/websocket has no GitHub Actions CI; its CI is .circleci/config.yml
+# (cimg/go 1.18/1.17/1.16, `go mod download` then `go test -v -race ./...`).
+# This workflow translates that matrix and packs the module zip.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional go test -run regex; empty runs the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  module-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache: false
+      - name: Build x/mod zip helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/helper"
+          cd "$RUNNER_TEMP/helper"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	f, err := os.Create(os.Args[1])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, module.Version{Path: os.Args[2], Version: os.Args[3]}, os.Args[4]); err != nil {
+          		log.Fatal(err)
+          	}
+          }
+          EOF
+          go mod init sealhelper
+          go get golang.org/x/mod@v0.24.0
+          go build -o "$RUNNER_TEMP/mkzip" .
+      - name: Create module zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/modsrc" "$RUNNER_TEMP/out"
+          cp -r "$GITHUB_WORKSPACE/." "$RUNNER_TEMP/modsrc/"
+          rm -rf "$RUNNER_TEMP/modsrc/.git" "$RUNNER_TEMP/modsrc/.github/workflows"
+          "$RUNNER_TEMP/mkzip" "$RUNNER_TEMP/out/v1.5.3.zip" github.com/gorilla/websocket v1.5.3 "$RUNNER_TEMP/modsrc"
+          unzip -l "$RUNNER_TEMP/out/v1.5.3.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/out/v1.5.3.zip
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.18", "1.17", "1.16"]
+    env:
+      GO111MODULE: "on"
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Lower ASLR entropy for pre-1.19 race detector
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Print the Go version
+        run: go version
+      - name: Fetch dependencies
+        run: go mod download
+      - name: Run go test (+ race detector)
+        run: |
+          set -euo pipefail
+          FILTER='${{ inputs.test-filter }}'
+          if [ -n "$FILTER" ]; then
+            go test -v -race -run "$FILTER" ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+          else
+            go test -v -race ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+          fi
+      - name: Test summary
+        if: always()
+        run: |
+          set -eu
+          LOG="$RUNNER_TEMP/test.log"
+          if [ ! -f "$LOG" ]; then echo "no test log"; exit 0; fi
+          echo "Package results:"
+          awk '/^(ok|FAIL|\?)[ \t]/' "$LOG"
+          echo "Skipped tests (with reasons):"
+          awk '/^[ \t]*--- SKIP/ {print; getline; print}' "$LOG"
+          awk -v gov="${{ matrix.go }}" '
+            /^[ \t]*--- PASS/ {p++}
+            /^[ \t]*--- FAIL/ {f++}
+            /^[ \t]*--- SKIP/ {s++}
+            END {printf "TEST SUMMARY (go %s): %d passed, %d failed, %d skipped\n", gov, p, f, s}' "$LOG"
